@@ -3,14 +3,22 @@ from datetime import datetime, timezone
 import re
 from flask_login import login_user, logout_user
 
+from backend.core.config import settings
 from backend.models.login_link import LoginLink
 from backend.models.server import Server
 from backend.models.tenant import Tenant, normalize_company_code
 from backend.models.user import User
 from backend.security.credential_crypto import encrypt_secret
+from backend.services.audit_service import AuditService
+from backend.services.login_security_service import LoginSecurityService
 from backend.services.windows_account_service import WindowsAccountService
 from backend.services.user_desktop_service import UserDesktopService
-from shared.security.password import hash_password, verify_password
+from shared.security.password import (
+    hash_password,
+    is_hashed_password,
+    validate_password_strength,
+    verify_password,
+)
 
 
 def _clean_text(value):
@@ -24,14 +32,41 @@ def _user_response(user):
 def _password_matches(password, stored_password):
     if not password or not stored_password:
         return False
+    if not is_hashed_password(stored_password):
+        return False
+    return verify_password(password, stored_password)
 
+
+def _check_password_strength(password):
+    min_length = max(int(getattr(settings, "PASSWORD_MIN_LENGTH", 10)), 8)
+    return validate_password_strength(password, min_length=min_length)
+
+
+def _log_login_event(action, *, user=None, company=None, username=None, ip_address=None, success=False, reason=None):
     try:
-        if verify_password(password, stored_password):
-            return True
+        AuditService.log(
+            action,
+            user=user,
+            category="auth",
+            ip_address=ip_address,
+            success=success,
+            reason=reason,
+            metadata={
+                "company_code": _clean_text(company),
+                "username": _clean_text(username),
+            },
+        )
     except Exception:
         pass
 
-    return password == stored_password
+
+def _revoke_user_sessions(user_id, reason):
+    try:
+        from backend.services.sessions_service import SessionsService
+
+        SessionsService.close_user_sessions(user_id, reason=reason)
+    except Exception:
+        pass
 
 
 def _normalize_bool(value, default=True):
@@ -118,6 +153,10 @@ class AuthService:
         if not username or not password:
             return None, "Username and password are required"
 
+        valid_pw, pw_error = _check_password_strength(password)
+        if not valid_pw:
+            return None, pw_error
+
         if User.username_exists(username):
             return None, "Username already exists"
 
@@ -128,7 +167,7 @@ class AuthService:
         return user, None
 
     @staticmethod
-    def login(username, password, token=None, inactive_status=401, company=None, remember_me=False):
+    def login(username, password, token=None, inactive_status=401, company=None, remember_me=False, ip_address=None):
         username = _clean_text(username)
         password = str(password or "")
         company = _clean_text(company)
@@ -142,8 +181,31 @@ class AuthService:
         if not username or not password:
             return None, "Username and password are required", 400
 
+        locked, retry_after = LoginSecurityService.is_locked(company, username, ip_address)
+        if locked:
+            _log_login_event(
+                "auth.login.locked",
+                company=company,
+                username=username,
+                ip_address=ip_address,
+                success=False,
+                reason="too_many_failed_attempts",
+            )
+            return None, f"Too many failed login attempts. Try again in {retry_after} seconds.", 429
+
         tenant = Tenant.get_by_code(company) if company else None
         if company and not tenant:
+            locked, retry_after = LoginSecurityService.record_failure(company, username, ip_address)
+            _log_login_event(
+                "auth.login.failed",
+                company=company,
+                username=username,
+                ip_address=ip_address,
+                success=False,
+                reason="invalid_company_code",
+            )
+            if locked:
+                return None, f"Too many failed login attempts. Try again in {retry_after} seconds.", 429
             return None, "Invalid company code, username or password", 401
 
         if tenant:
@@ -154,6 +216,18 @@ class AuthService:
                 return None, "Company code is required for this username", 400
             user = candidates[0] if candidates else None
         if not user or not _password_matches(password, user.get("password")):
+            locked, retry_after = LoginSecurityService.record_failure(company, username, ip_address)
+            _log_login_event(
+                "auth.login.failed",
+                user=user,
+                company=company,
+                username=username,
+                ip_address=ip_address,
+                success=False,
+                reason="invalid_credentials",
+            )
+            if locked:
+                return None, f"Too many failed login attempts. Try again in {retry_after} seconds.", 429
             return None, "Invalid username or password", 401
 
         if not user.is_active:
@@ -164,16 +238,18 @@ class AuthService:
             if not user_tenant or not user_tenant.get("is_active") or user_tenant.get("registration_status") != "active":
                 return None, "Company account is inactive", 423
 
-        if user.two_factor_enabled and not _clean_text(token):
-            return None, "Two-factor code is required", 401
-
-        # 2FA verification is not configured yet; keep the response explicit.
-        if user.two_factor_enabled:
-            return None, "Two-factor verification is not configured", 501
-
+        LoginSecurityService.clear(company, username, ip_address)
         _sync_windows_credentials_from_login(user, username, password)
         login_user(user, remember=bool(remember_me))
         User.update_login(user.id, tenant_id=user.get("tenant_id"))
+        _log_login_event(
+            "auth.login.succeeded",
+            user=user,
+            company=company,
+            username=username,
+            ip_address=ip_address,
+            success=True,
+        )
         return user, "Login successful", 200
 
     @staticmethod
@@ -270,6 +346,10 @@ class AuthService:
 
         if not username or not password:
             return {"message": "Username and password are required"}, 400
+
+        valid_pw, pw_error = _check_password_strength(password)
+        if not valid_pw:
+            return {"message": pw_error}, 400
 
         actor = User.get_by_id(actor_id) if actor_id else None
         tenant_id = actor.get("tenant_id") if actor else None
@@ -382,8 +462,13 @@ class AuthService:
             updates["email"] = email
 
         password = data.get("password")
+        password_changed = False
         if password:
+            valid_pw, pw_error = _check_password_strength(str(password))
+            if not valid_pw:
+                return {"message": pw_error}, 400
             updates["password"] = hash_password(str(password))
+            password_changed = True
 
         role = data.get("role") or data.get("role_name")
         if role:
@@ -392,8 +477,11 @@ class AuthService:
             except ValueError as error:
                 return {"message": str(error)}, 400
 
+        user_disabled = False
         if "is_active" in data:
-            updates["is_active"] = _normalize_bool(data.get("is_active"))
+            is_active = _normalize_bool(data.get("is_active"))
+            updates["is_active"] = is_active
+            user_disabled = not is_active
 
         if "default_application_id" in data:
             updates["default_application_id"] = _clean_text(data.get("default_application_id")) or None
@@ -401,6 +489,10 @@ class AuthService:
         updates.update(_windows_account_updates(data, user))
 
         User.update(user_id, updates, tenant_id=tenant_id)
+        if password_changed:
+            _revoke_user_sessions(user_id, reason="password_changed")
+        elif user_disabled:
+            _revoke_user_sessions(user_id, reason="user_disabled")
         updated_user = User.get_by_id(user_id, tenant_id=tenant_id)
 
         return {

@@ -33,7 +33,7 @@ def decrypt_secret(value):
 
     text = str(value)
     if not text.startswith(PREFIX):
-        return text
+        return ""
 
     token = text[len(PREFIX):]
     try:

@@ -194,6 +194,11 @@ def login():
     login_options = {
         "inactive_status": 403 if connection_type in {"remoteapp", "desktop"} else 401,
         "remember_me": _normalize_bool(data.get("remember_me"), False),
+        "ip_address": (
+            request.headers.get("X-Real-IP")
+            or (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
+            or request.remote_addr
+        ),
     }
     if str(data.get("company_code") or data.get("company") or "").strip():
         login_options["company"] = data.get("company_code") or data.get("company")
@@ -206,8 +211,8 @@ def login():
 
     if not user:
         extra = {}
-        if status == 401 and "Two-factor" in message:
-            extra["requires_2fa"] = True
+        if status == 429:
+            extra["retry_locked"] = True
 
         if connection_type == "remoteapp":
             return jsonify({"success": False, "error": message, **extra}), status
