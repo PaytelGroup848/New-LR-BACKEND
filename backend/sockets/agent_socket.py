@@ -154,7 +154,7 @@ def handle_agent_connect(data):
         except Exception as error:
             logger.warning("Pending RemoteApp sync did not start: %s", error)
         try:
-            socketio.emit(
+           cast(Any, socketio).emit(
                 "enforce_session_lockdown",
                 {
                     "agent_id": agent_id,
